@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/../../includes/http_client.php';
 
 require_once '../../includes/connect_endpoint.php';
 require_once '../../includes/validate_endpoint.php';
@@ -71,8 +72,11 @@ if (
         'Content-Type: application/json'
     ]);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
 
     // Execute the request
+    wallos_configure_proxy_for($ch);
     $response = curl_exec($ch);
 
     // Close the cURL session

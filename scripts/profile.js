@@ -324,17 +324,34 @@ function exportAsJson() {
         });
 }
 
+function csvField(value) {
+    const stringValue = String(value ?? '');
+    // Notes can now be multi-paragraph Markdown, so a field with an embedded
+    // newline is common, not an edge case - quote (RFC 4180) whenever a
+    // comma, quote, or newline would otherwise corrupt the row structure.
+    if (/[",\r\n]/.test(stringValue)) {
+        return '"' + stringValue.replace(/"/g, '""') + '"';
+    }
+    return stringValue;
+}
+
+// The BOM tells Excel the file is UTF-8; without it, "£" is read as Windows-1252
+// and shows up as "Â£" (#863).
+function csvDataUri(csv) {
+    return 'data:text/csv;charset=utf-8,' + encodeURIComponent('\uFEFF' + csv);
+}
+
 function exportAsCsv() {
     fetch("endpoints/subscriptions/export.php")
         .then(response => response.json())
         .then(data => {
             if (data.success) {
                 const subscriptions = data.subscriptions;
-                const header = Object.keys(subscriptions[0]).join(',');
-                const csv = subscriptions.map(subscription => Object.values(subscription).join(',')).join('\n');
+                const header = Object.keys(subscriptions[0]).map(csvField).join(',');
+                const csv = subscriptions.map(subscription => Object.values(subscription).map(csvField).join(',')).join('\n');
                 const csvWithHeader = header + '\n' + csv;
                 const element = document.createElement('a');
-                element.setAttribute('href', 'data:text/plain;charset=utf-8,' + encodeURIComponent(csvWithHeader));
+                element.setAttribute('href', csvDataUri(csvWithHeader));
                 element.setAttribute('download', 'subscriptions.csv');
                 element.style.display = 'none';
                 document.body.appendChild(element);
@@ -346,6 +363,57 @@ function exportAsCsv() {
         })
         .catch(error => {
             showErrorMessage(translate('unknown_error'));
+        });
+}
+
+function exportUserData() {
+    fetch("endpoints/user/export_data.php", { method: "POST", headers: { "X-CSRF-Token": window.csrfToken } })
+        .then(response => response.json())
+        .then(result => {
+            if (!result.success) {
+                showErrorMessage(result.message);
+                return;
+            }
+            // A Blob, not a data: URI: embedded logos can make the file large.
+            const url = URL.createObjectURL(new Blob([JSON.stringify(result.data)], { type: "application/json" }));
+            const element = document.createElement('a');
+            element.href = url;
+            element.download = 'wallos-data.json';
+            document.body.appendChild(element);
+            element.click();
+            element.remove();
+            URL.revokeObjectURL(url);
+        })
+        .catch(() => showErrorMessage(translate('unknown_error')));
+}
+
+function importUserData(input) {
+    const file = input.files[0];
+    if (!file || !confirm(input.dataset.confirm)) {
+        input.value = "";
+        return;
+    }
+
+    const button = document.querySelector("#import-data");
+    button.disabled = true;
+    const body = new FormData();
+    body.append("file", file);
+
+    fetch("endpoints/user/import_data.php", { method: "POST", headers: { "X-CSRF-Token": window.csrfToken }, body })
+        .then(response => response.json())
+        .then(result => {
+            if (result.success) {
+                showSuccessMessage(result.message);
+                // Everything on the page may show what was just replaced.
+                setTimeout(() => location.reload(), 3000);
+            } else {
+                showErrorMessage(result.message);
+            }
+        })
+        .catch(() => showErrorMessage(translate('unknown_error')))
+        .finally(() => {
+            button.disabled = false;
+            input.value = "";
         });
 }
 

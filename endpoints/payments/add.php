@@ -5,6 +5,8 @@ require_once '../../includes/inputvalidation.php';
 require_once '../../includes/getsettings.php';
 require_once '../../includes/validate_endpoint.php';
 require_once '../../includes/ssrf_helper.php';
+require_once '../../includes/http_client.php';
+require_once '../../includes/logo_fetch.php';
 
 if (!file_exists('../../images/uploads/logos')) {
     mkdir('../../images/uploads/logos', 0777, true);
@@ -27,60 +29,17 @@ function validateFileExtension($fileExtension)
 
 function getLogoFromUrl($url, $uploadDir, $name, $i18n, $settings)
 {
-    $currentUrl = $url;
-    $maxRedirects = 3;
+    $fetch = wallos_fetch_logo_url($url);
+    if (!$fetch['success']) {
+        $messages = ['invalid_url' => 'Invalid URL format.', 'invalid_ip' => 'Invalid IP Address.'];
+        return ["success" => false, "message" => $messages[$fetch['error']] ?? "Failed to fetch image."];
+    }
 
-    for ($i = 0; $i <= $maxRedirects; $i++) {
-        if (!filter_var($currentUrl, FILTER_VALIDATE_URL) || !preg_match('/^https?:\/\//i', $currentUrl)) {
-            return ["success" => false, "message" => "Invalid URL format."];
-        }
+    $fileName = time() . '-payments-' . sanitizeFilename($name) . '.png';
+    $uploadFile = rtrim($uploadDir, '/') . '/' . $fileName;
 
-        $host = parse_url($currentUrl, PHP_URL_HOST);
-        $port = parse_url($currentUrl, PHP_URL_PORT) ?: (parse_url($currentUrl, PHP_URL_SCHEME) === 'https' ? 443 : 80);
-        
-        $ip = gethostbyname($host);
-
-        $is_private = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false 
-                      || is_cgnat_ip($ip);
-
-        if ($is_private) {
-            return ["success" => false, "message" => "Invalid IP Address."];
-        }
-
-        $ch = curl_init($currentUrl);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 5);
-        curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wallos/1.0');
-        
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false); 
-
-        curl_setopt($ch, CURLOPT_RESOLVE, ["{$host}:{$port}:{$ip}"]);
-
-        $imageData = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-
-        if ($httpCode >= 300 && $httpCode < 400) {
-            $redirectUrl = curl_getinfo($ch, CURLINFO_REDIRECT_URL);
-            curl_close($ch);
-            if (!$redirectUrl) break;
-            
-            $currentUrl = $redirectUrl;
-            continue;
-        }
-
-        if ($imageData !== false && $httpCode === 200) {
-            $timestamp = time();
-            $fileName = $timestamp . '-payments-' . sanitizeFilename($name) . '.png';
-            $uploadFile = rtrim($uploadDir, '/') . '/' . $fileName;
-
-            if (saveLogo($imageData, $uploadFile, $name, $settings)) {
-                unset($ch);
-                return $fileName;
-            }
-        }
-
-        unset($ch);
-        break; 
+    if (saveLogo($fetch['data'], $uploadFile, $name, $settings)) {
+        return ["success" => true, "filename" => $fileName];
     }
 
     return ["success" => false, "message" => "Failed to fetch image."];
@@ -96,34 +55,21 @@ function saveLogo($imageData, $uploadFile, $name, $settings)
         imagepng($image, $tempFile);
         imagedestroy($image);
 
-        if (extension_loaded('imagick')) {
-            $imagick = new Imagick($tempFile);
-            if ($removeBackground) {
-                $fuzz = Imagick::getQuantum() * 0.1; // 10%
-                $imagick->transparentPaintImage("rgb(247, 247, 247)", 0, $fuzz, false);
-            }
-            $imagick->setImageFormat('png');
-            $imagick->writeImage($uploadFile);
-
-            $imagick->clear();
-            $imagick->destroy();
-        } else {
-            // Alternative method if Imagick is not available
-            $newImage = imagecreatefrompng($tempFile);
-            if ($removeBackground) {
-                imagealphablending($newImage, false);
-                imagesavealpha($newImage, true);
-                $transparent = imagecolorallocatealpha($newImage, 0, 0, 0, 127);
-                imagefill($newImage, 0, 0, $transparent);  // Fill the entire image with transparency
-                imagepng($newImage, $uploadFile);
-                imagedestroy($newImage);
-            }
-            imagepng($newImage, $uploadFile);
-            imagedestroy($newImage);
+        $newImage = imagecreatefrompng($tempFile);
+        if ($removeBackground) {
+            require_once __DIR__ . '/../../includes/gd_background_removal.php';
+            // Paint out the near-white background with ~10% fuzz
+            gdRemoveBackgroundColor($newImage, 247, 247, 247);
         }
+        // Crop/trim transparent margins
+        require_once __DIR__ . '/../../includes/gd_background_removal.php';
+        $newImage = gdCropTransparent($newImage, 2);
+
+        $saved = imagepng($newImage, $uploadFile);
+        imagedestroy($newImage);
         unlink($tempFile);
 
-        return true;
+        return $saved;
     } else {
         return false;
     }
@@ -166,6 +112,12 @@ function resizeAndUploadLogo($uploadedFile, $uploadDir, $name)
             if ($fileExtension === 'png') {
                 imagesavealpha($image, true);
             }
+
+            // Crop/trim transparent margins (ensure we update dimensions after cropping)
+            require_once __DIR__ . '/../../includes/gd_background_removal.php';
+            $image = gdCropTransparent($image, 2);
+            $width = imagesx($image);
+            $height = imagesy($image);
 
             $newWidth = $width;
             $newHeight = $height;
@@ -224,7 +176,28 @@ if ($name === "" || ($iconUrl === "" && empty($_FILES['paymenticon']['name']))) 
 $icon = "";
 
 if ($iconUrl !== "") {
-    $icon = getLogoFromUrl($iconUrl, '../../images/uploads/logos/', $name, $i18n, $settings);
+    // getLogoFromUrl() reported failure as an array and success as a bare
+    // string, and neither the caller nor the bind below looked. The array went
+    // into the icon column, the insert failed, and this endpoint answered with
+    // a plain-text error the page cannot read, so the user saw "Unknown
+    // error, please try again" while the reason the helper had already worked
+    // out was thrown away, and error_reporting above kept the warning out of
+    // the log (closes #1185).
+    //
+    // Both subscription copies of this helper already answer
+    // ['success' => bool, 'filename'|'message'] and are checked at the call
+    // site; this is that shape.
+    $result = getLogoFromUrl($iconUrl, '../../images/uploads/logos/', $name, $i18n, $settings);
+
+    if (empty($result['success'])) {
+        echo json_encode([
+            "success" => false,
+            "message" => $result['message'] ?? translate('error', $i18n)
+        ]);
+        exit();
+    }
+
+    $icon = $result['filename'];
 } else {
     if (!empty($_FILES['paymenticon']['name'])) {
         $fileType = mime_content_type($_FILES['paymenticon']['tmp_name']);

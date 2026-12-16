@@ -14,7 +14,13 @@ $_SESSION['username'] = $username;
 $_SESSION['loggedin'] = true;
 $_SESSION['main_currency'] = $main_currency;
 $_SESSION['userId'] = $userId;
+wallos_session_bind_credentials($db);
 $_SESSION['from_oidc'] = true; // Indicate this session is from OIDC login
+
+// Kept for RP-initiated logout, which providers like Keycloak require (#891).
+if (isset($tokenData['id_token']) && is_string($tokenData['id_token'])) {
+    $_SESSION['oidc_id_token'] = $tokenData['id_token'];
+}
 
 $cookieExpire = time() + (86400 * 30); // 30 days
 
